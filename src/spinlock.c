@@ -1,0 +1,260 @@
+// Mutual exclusion spin locks.
+
+#include "types.h"
+#include "defs.h"
+#include "param.h"
+#include "x86.h"
+#include "memlayout.h"
+#include "mmu.h"
+#include "proc.h"
+#include "spinlock.h"
+extern int sem_used_count; // 当前正在使用的信号量数量
+
+// 信号量结构体定义
+struct sem {
+    struct spinlock lock;   // 内核自旋锁，用于保护信号量的操作
+    int resource_count;     // 资源计数器
+    int* procs;             // 阻塞的进程号数组
+    int allocated;          // 信号量是否被分配（1：已分配，0：未分配）
+};
+extern struct sem sems[SEM_MAX_NUM]; // 信号量数组，支持最多 SEM_MAX_NUM 个信号量
+void
+initlock(struct spinlock *lk, char *name)
+{
+  lk->name = name;
+  lk->locked = 0;
+  lk->cpu = 0;
+}
+
+// Acquire the lock.
+// Loops (spins) until the lock is acquired.
+// Holding a lock for a long time may cause
+// other CPUs to waste time spinning to acquire it.
+void
+acquire(struct spinlock *lk)
+{
+  pushcli(); // disable interrupts to avoid deadlock.
+  if(holding(lk))
+    panic("acquire");
+
+  // The xchg is atomic.
+  while(xchg(&lk->locked, 1) != 0)
+    ;
+
+  // Tell the C compiler and the processor to not move loads or stores
+  // past this point, to ensure that the critical section's memory
+  // references happen after the lock is acquired.
+  __sync_synchronize();
+
+  // Record info about lock acquisition for debugging.
+  lk->cpu = mycpu();
+  getcallerpcs(&lk, lk->pcs);
+}
+
+// Release the lock.
+void
+release(struct spinlock *lk)
+{
+  if(!holding(lk))
+    panic("release");
+
+  lk->pcs[0] = 0;
+  lk->cpu = 0;
+
+  // Tell the C compiler and the processor to not move loads or stores
+  // past this point, to ensure that all the stores in the critical
+  // section are visible to other cores before the lock is released.
+  // Both the C compiler and the hardware may re-order loads and
+  // stores; __sync_synchronize() tells them both not to.
+  __sync_synchronize();
+
+  // Release the lock, equivalent to lk->locked = 0.
+  // This code can't use a C assignment, since it might
+  // not be atomic. A real OS would use C atomics here.
+  asm volatile("movl $0, %0" : "+m" (lk->locked) : );
+
+  popcli();
+}
+
+// Record the current call stack in pcs[] by following the %ebp chain.
+void
+getcallerpcs(void *v, uint pcs[])
+{
+  uint *ebp;
+  int i;
+
+  ebp = (uint*)v - 2;
+  for(i = 0; i < 10; i++){
+    if(ebp == 0 || ebp < (uint*)KERNBASE || ebp == (uint*)0xffffffff)
+      break;
+    pcs[i] = ebp[1];     // saved %eip
+    ebp = (uint*)ebp[0]; // saved %ebp
+  }
+  for(; i < 10; i++)
+    pcs[i] = 0;
+}
+
+// Check whether this cpu is holding the lock.
+int
+holding(struct spinlock *lock)
+{
+  return lock->locked && lock->cpu == mycpu();
+}
+
+// Pushcli/popcli are like cli/sti except that they are matched:
+// it takes two popcli to undo two pushcli.  Also, if interrupts
+// are off, then pushcli, popcli leaves them off.
+
+void
+pushcli(void)
+{
+  int eflags;
+
+  eflags = readeflags();
+  cli();
+  if(mycpu()->ncli == 0)
+    mycpu()->intena = eflags & FL_IF;
+  mycpu()->ncli += 1;
+}
+
+void
+popcli(void)
+{
+  if(readeflags()&FL_IF)
+    panic("popcli - interruptible");
+  if(--mycpu()->ncli < 0)
+    panic("popcli");
+  if(mycpu()->ncli == 0 && mycpu()->intena)
+    sti();
+}
+
+int sem_used_count = 0;                // 当前正在使用的信号量数量
+struct sem sems[SEM_MAX_NUM];          // 信号量数组
+
+void initsem() {
+    int i;
+    for (i = 0; i < SEM_MAX_NUM; i++) {
+        initlock(&(sems[i].lock), "semaphore"); // 初始化自旋锁
+        sems[i].allocated = 0;                 // 设置信号量为未分配
+    }
+    return;
+}
+//��
+int do_sem_create(int n_sem){
+    for (int i = 0; i < SEM_MAX_NUM; i++) {
+        acquire(&sems[i].lock);
+        if (sems[i].allocated == 0) {
+            sems[i].allocated = 1;
+            sems[i].resource_count = n_sem;
+            cprintf("create %d sem\n", i);
+            release(&sems[i].lock);
+            return i;
+        }
+        release(&sems[i].lock);
+    }
+    return -1; 
+}
+
+int sys_sem_create(void) {
+    int n_sem;
+
+    if (argint(0, &n_sem) < 0 || n_sem < 0)
+        return -1; // ������Ч�����ش���
+
+    
+#if 0
+    for (i = 0; i < SEM_MAX_NUM; i++) {
+        acquire(&sems[i].lock);
+        if (sems[i].allocated == 0) {
+            sems[i].allocated = 1;
+            sems[i].resource_count = n_sem;
+            cprintf("create %d sem\n", i);
+            release(&sems[i].lock);
+            return i;
+        }
+        release(&sems[i].lock);
+    }
+    return -1; // ���û�п����ź��������ش���
+#endif
+    return do_sem_create(n_sem);
+}
+
+int sys_sem_free(void) {
+    int id;
+
+    if (argint(0, &id) < 0 || id < 0 || id >= SEM_MAX_NUM)
+        return -1;
+
+    acquire(&sems[id].lock);
+    if (sems[id].allocated == 1) { // 如果信号量已分配
+        sems[id].allocated = 0;    // 标记为未分配
+        sems[id].resource_count = 0; // 重置资源计数
+        cprintf("free %d sem\n", id);
+    }
+    release(&sems[id].lock);
+    return 0;
+}
+
+void do_sem_p(int id){
+    acquire(&sems[id].lock); // ��ȡ�ź�����
+
+    sems[id].resource_count--; // ��Դ������ 1
+
+    if (sems[id].resource_count < 0) { // �����Դ����
+        sleep(&sems[id], &sems[id].lock); // ������ǰ���̣��ͷ������ȴ���Դ
+    }
+
+    release(&sems[id].lock); // �ͷ��ź�����
+}
+
+int sys_sem_p(void) {
+    int id;
+
+    // ��ȡ������ź��� ID ����
+    if (argint(0, &id) < 0 || id < 0 || id >= SEM_MAX_NUM)
+        return -1; // ������Ч�����ش���
+
+    do_sem_p(id);
+#if 0
+    acquire(&sems[id].lock); // ��ȡ�ź�����
+
+    sems[id].resource_count--; // ��Դ������ 1
+
+    if (sems[id].resource_count < 0) { // �����Դ����
+        sleep(&sems[id], &sems[id].lock); // ������ǰ���̣��ͷ������ȴ���Դ
+    }
+
+    release(&sems[id].lock); // �ͷ��ź�����
+#endif
+    return 0; // �ɹ���ȡ�ź�����Դ
+}
+
+void do_sem_v(int id){
+    acquire(&sems[id].lock); // ��ȡ�ź�����
+    sems[id].resource_count += 1; // ��Դ������ 1
+
+    if (sems[id].resource_count < 1) { // ����������ȴ��Ľ���
+        wakeup1p(&sems[id]); // ���ѵȴ�����Դ��һ������
+    }
+
+    release(&sems[id].lock); // �ͷ��ź�����
+}
+
+int sys_sem_v(void) {
+    int id;
+    if (argint(0, &id) < 0 || id < 0 || id >= SEM_MAX_NUM) return -1;
+    do_sem_v(id);
+#if 0
+    acquire(&sems[id].lock); // ��ȡ�ź�����
+
+    sems[id].resource_count += 1; // ��Դ������ 1
+
+    if (sems[id].resource_count < 1) { // ����������ȴ��Ľ���
+        wakeup1p(&sems[id]); // ���ѵȴ�����Դ��һ������
+    }
+
+    release(&sems[id].lock); // �ͷ��ź�����
+#endif
+    return 0; // �ɹ��ͷ��ź�����Դ
+}
+

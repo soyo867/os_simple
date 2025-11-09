@@ -1,0 +1,3 @@
+对应的系统调用有 join 和 chone 
+详细介绍在md中
+对应的应用程序为testthread

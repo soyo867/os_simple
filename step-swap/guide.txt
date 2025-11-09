@@ -1,0 +1,24 @@
+页面的换入换出通过增设一组page_swap结构体:
+  struct page_swap{
+     void *paddr,
+     void *vaddr,
+     struct proc *proc;
+     char in_use;
+     char has_data;
+  }page_swap_arr[MAX_SWAP_PAGES];
+  硬盘的swap区以一个常规文件的形式存在，在概念上被分成MAX_SWAP_PAGES个4K存储块，跟page_swap_arr数组的下标对应。
+  每次fork建立用户空间映射时，我们为每一个pte都建立一个swap记录，记录这个物理页的主人。在页面换出时，把物理页的内容写入相应的swap文件偏移，在页面换入时，先扫描page_swap_arr表，检测是否还"另有它主",即，是否存在其它进程页表映射了该页，如果有，先换出。然后换入，从swap文件的相应偏移读入4K到物理页。
+  每次对一个page_swap执行换出，都会根据proc和vaddr字段定位到相应的页表项，擦除其PTE_P标记，使进程感知到。感知到的形式是，下次访问该页会触发page fault。处理例程通过分析出错码和检测PTE_P位，能判断出是缺页异常。
+  每次对一个page_swap执行换入，也是根据proc和vaddr字段定位到相应的页表项，恢复其PTE_P标记，并返回用户空间继续运行。
+  page swap模块确保自身不申请内存页(除了初始化阶段)。
+
+  读写磁盘采用bread/bwrite, MakeFile里扩大了fs.img的尺寸，swap读写不经过文件系统，存放在文件系统之后的区块。
+
+  
+
+buddy系统改进:
+  在free_pages(pg, order)，buddy会遍历区间2^order次方个页，发现存在_count还未释放的页，会放弃大块回收，转而逐个回收。导致这种情形的场合，除了页面换入换出，还有偶尔的mappages引用。
+ 
+
+  
+

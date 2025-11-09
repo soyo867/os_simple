@@ -1,0 +1,17 @@
+实现了简单的消息队列。
+
+内核函数:
+int mq_open(char *key);
+int mq_send(char *key, ipc_msg_t *src);
+int mq_recv(char *key, ipc_msg_t *dest);
+
+对应的系统调用同名。
+
+相关文件 qq3_mq.c qq3_mq.h  ipc_msg.h testmq.c（测试程序）
+
+消息阻塞基于信号量，简单调整了信号量相关函数，spinlock.c
+
+之前尝试的消息队列实现似乎与伙伴系统不太兼容所以舍弃了但是保留了之前消息队列的实现主文件和测试程序文件：
+分别是：
+messagequeue.c和msg_test
+今后会尝试继续优化这一部分。

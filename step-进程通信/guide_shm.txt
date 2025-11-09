@@ -1,0 +1,147 @@
+内核实现了简化版的共享内存(qq3_shm.c)，主要简化如下:
+1, 直接采用字符串作为共享内存区的key，未实现ftok相关函数。
+2, shmget分解为两个系统调用,shmcreate和shmexist。
+3, 不支持主动dettach,即，未导出shmdt系统调用。撤销操作在进程退出时被动执行。
+
+相关系统调用:
+int shmcreate(char * key, int len);
+创建一个共享内存区，标识为key。成功返回0 失败返回-错误码
+
+u32 shmat(char *key, int flags);
+绑定共享内存区，或者说，把共享内存区映射到当前进程的虚存空间。
+成功时返回映射的虚存地址。失败返回-错误码。
+
+int shmexist(char *key);
+检测标识为key的共享内存区是否存在。
+存在返回1，不存在返回0，失败返回-错误码。
+
+相关数据结构:
+//shm标识最长16字节
+#define LEN_SHM_KEY 16
+//每个共享内存区最多支持4个用户，即，最多shmat四次
+#define MAX_SHM_USER 4
+//系统最多支持8个共享内存区
+#define LEN_SHM_TBL 8
+
+typedef struct shm_user{
+	struct proc *proc;		//发起绑定的进程
+	u32 va;					//映射到进程的虚存地址
+	int flags;				//进程主张的访问权限,1表示读，3表示读写
+}shm_user_t;
+
+typedef struct shm{
+	char key[LEN_SHM_KEY];	//访问标识
+	u32 len;				//共享内存区长度
+	void *buf;				//内核视角的内存区地址
+	shm_user_t users[MAX_SHM_USER];		//每次shmat耗用一个user
+}shm_t;
+
+基本函数流程:
+共享内存区的创建
+int shmcreate(char * key, int len){
+	//首先强制把长度向上取整到最近的2的幂，这是从buddy系统申请内存的粒度
+	int order = order_for_size(len);
+	len = (1UL<<order) * PGSIZE;
+
+	...	
+
+	//在shmtbl表里找到第一个空闲的表项，用来存储即将创建的shm信息
+	for(i = 0; i < LEN_SHM_TBL; i++){
+		cur = shmtbl + i;
+		if(cur->key[0] == 0) break;
+	}	
+
+	//从buddy系统中分配物理内存
+	char *shmbuf = __alloc_pages(order, 0);
+	if(shmbuf == 0){
+		release(&shm_big_lock);
+	       	return -ENOMEM;
+	}
+
+	//在page结构体里标记SHM,mappages和unmappage会识别这个标记并小心处理
+	for(u32 v = (u32)shmbuf; v < (u32)shmbuf + len; v += PGSIZE){
+		struct page *pg = va2page(v);
+		pg->is_shm = 1;	
+	}
+
+	//到这里能确认创建成功了，正式写入结构体
+	clear_shm_struct(cur);
+	strncpy(cur->key, key, LEN_SHM_KEY);
+	cur->buf = shmbuf;
+	cur->len = len;
+
+	...
+}
+
+共享内存的绑定
+u32 shmat(char *key, int flags){
+	//先根据key标识，从shmtbl表里找到相应的结构体
+	int idx = shmfind(key);
+	...
+	shm_t *shm = shmtbl + idx;
+
+	//从shm结构体的users数组里，分配一个空闲项
+	//用于存储即将产生的绑定信息
+	...
+	uidx = shm_user_alloc(shm);
+	...
+	shm_user_t *shmuser = shm->users + uidx;
+
+	//调用find_vma，在当前进程的虚存空间找到一段
+	//长度至少为len的空闲区间，用来映射共享内存区
+	struct proc * curproc = myproc();
+	u32 start_va = find_vma(curproc->pgdir, 0, shm->len); 
+
+	...
+	//接下来建立映射
+	int perms = PTE_U;
+	if(flags == 3) perms |= PTE_W;
+	mappages(curproc->pgdir, (void *)start_va, shm->len, __pa(shm->buf), perms, 0);
+	
+	//确认成功后再写入shmuser结构体
+	shmuser->proc = curproc;
+	shmuser->va = start_va;
+	shmuser->flags = flags;
+
+	...
+}
+
+
+相关调整:
+为了支持共享内存，内核的其它模块做了一些调整。
+1,引用计数
+共享内存区的物理页不参与引用计数，它们的page结构体里被打上了is_shm标记，mappages和unmappage遇到此标记，会忽略引用计数的统计和响应。
+int mappages(...){
+	...
+	  if(!pg->is_shm){
+		  inc_page_map(pg);
+	  }
+	...
+}
+
+void unmappage(...){
+	...
+	else if(page->is_shm);
+	else{
+      	dec_page_map(page);
+		try_free_page(page);
+	}
+}
+也就是说，共享内存页最终的释放，不由通用的unmappage负责，而是由shm模块负责。
+
+
+2,进程退出时的被动shmdt 
+出于简化，内核暂时不支持主动的shmdt，而是在进程exit时被动解邦。
+[proc.c]
+void exit(void)
+{
+	...
+  //0表示撤销所有与该进程有关的映射
+  _shmdt(curproc, 0);
+}
+
+
+
+相关演示见testshm.c 
+命令 testshm
+
